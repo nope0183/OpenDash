@@ -28,4 +28,8 @@ a7875df3d5d443f38527ef959316adfa7118bef36e59760daba3fae291579b61  OpenDash-v2.2.
 318cd1c984e68dc202dc9675ccf4f720ce17e23905d5fda3b762eca4b63441d4  OpenDash-v2.2.7-cyd_2usb-factory.bin
 b909225fc2bf3c7a2e5f2e97cd2f39b068f664ba230d836ed293ed1087affc6c  OpenDash-v2.2.7-cyd_ili9341.bin
 8bfbbcecfc8cf568dce58cc8f7c9ede2085db871f483010dc9c123349f7bf935  OpenDash-v2.2.7-cyd_ili9341-factory.bin
+798e01dbe24b26cfd3d225e5ad139e4f0c6eea7f05859c992cc25424cbbb6244  OpenDash-v2.2.8-cyd_2usb.bin
+61fc08e5b8aa381373225634e4572daecb7361c549d525991484fb7717db5969  OpenDash-v2.2.8-cyd_2usb-factory.bin
+c8bd3e8eea23314db1c92aab699ab3afe7a01bfda910bb34a8f2a98f1fad7862  OpenDash-v2.2.8-cyd_ili9341.bin
+a3eb1bfd8a22f2d559ef5770c1c9f43981afc7c83a5331fdba9759154ae1442e  OpenDash-v2.2.8-cyd_ili9341-factory.bin
 53b39ac69f21abb9b90559315ea6cb0ab00216639cdccf2fec5c61d04e0aa970  partitions.bin

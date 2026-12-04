@@ -87,6 +87,7 @@ static NimBLEUUID NUS_RX ("6e400003-b5a3-f393-e0a9-e50e24dcca9e");  // увед�
 #define ADDR_APP 0x3E
 #define ADDR_ESC 0x20
 #define ADDR_BMS 0x22
+#define CMD_SHFW_PASS 0x3C
 
 enum Id : uint8_t { SPEED, TRIP, TOTAL_LO, TOTAL_HI, ETEMP, SOC, AMP, VOLT, BTEMP, SERIAL_NO, FW, RIDE_MODE };
 struct Item { uint8_t dev, reg, len; Id id; };
@@ -119,6 +120,7 @@ struct Data {
 struct ShfwRx { volatile bool pending, ok; volatile uint8_t reg, len; uint8_t data[SHFW_MAX_XFER]; } shfwRx;
 // Ответ на запрос версии SHFW: 5A A5 00 3E 20 39 00 68 FF (dst=ESC, cmd=0x39, arg=0). Формат ответа сохраняется как есть.
 struct ShfwVerRx { volatile bool pending, ok; volatile uint8_t len; uint8_t data[SHFW_VER_MAX]; } shfwVerRx;
+struct ShfwPassRx { volatile bool pending, ok; volatile uint8_t present; } shfwPassRx;
 
 // Эффекты ARGB-ленты. Значения 0..3 совпадают с прошлыми выпусками,
 // поэтому настройки из NVS читаются без миграции. Имена берутся из
@@ -610,6 +612,13 @@ void handlePlainFrame(const uint8_t* f, size_t n) {
     return;
   }
 
+  if (shfwPassRx.pending && src == ADDR_ESC && dst == ADDR_APP && cmd == CMD_SHFW_PASS &&
+      arg == 0x00 && len >= 1 && n >= (size_t)7 + len && f[7] <= 1) {
+    shfwPassRx.present = f[7];
+    shfwPassRx.ok = true;
+    shfwPassRx.pending = false;
+  }
+
   if (shfwVerRx.pending && src == ADDR_ESC && dst == ADDR_APP && authState == AUTH_READY && n >= (size_t)7 + len) {
     if (cmd == 0x39 || arg == 0x39) {
       uint8_t k = len > SHFW_VER_MAX ? SHFW_VER_MAX : len;
@@ -798,6 +807,11 @@ void sendRead(uint8_t dev, uint8_t reg, uint8_t n) {
 #define CMD_CFG_WRITE 0x32
 static void shfwSendCfgRead(uint8_t reg, uint8_t bytes) { sendPacket(ADDR_ESC, CMD_CFG_READ, reg, &bytes, 1); }
 static bool shfwEnabled = false;
+static bool shfwPassKnown = false, shfwPassPresent = false, shfwPassUnlocked = false;
+enum ShfwPassScreenMode : uint8_t { SPM_MENU, SPM_UNLOCK, SPM_SET, SPM_CONFIRM, SPM_RESET_CONFIRM };
+static ShfwPassScreenMode shfwPassScreenMode = SPM_MENU;
+static char shfwPassEntry[11] = "", shfwPassFirst[11] = "", shfwPassMessage[120] = "";
+static uint8_t shfwPassLen = 0;
 static uint16_t shfwWord[256];     // кэш прочитанных слов регистров
 static uint8_t shfwHave[256];      // сколько байт регистра есть в кэше (0/1/2)
 static int8_t shfwDetected = -1;   // -1 не проверяли, 0 SHFW не найдена, 1 найдена
@@ -825,6 +839,54 @@ static bool shfwReadReg(uint8_t reg, uint8_t len, uint16_t& word) {
     }
   }
   return false;
+}
+
+static bool shfwPassQuery(bool& present) {
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (!shfwLive()) return false;
+    shfwPassRx.ok = false;
+    shfwPassRx.pending = true;
+    sendPacket(ADDR_ESC, CMD_SHFW_PASS, 0x00, nullptr, 0);
+    uint32_t t0 = millis();
+    while (shfwPassRx.pending && millis() - t0 < 600) delay(3);
+    shfwPassRx.pending = false;
+    if (shfwPassRx.ok) {
+      present = shfwPassRx.present != 0;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool shfwPassSend(uint8_t action, const uint8_t* code = nullptr, uint8_t len = 0) {
+  if (!shfwLive() || len > 10) return false;
+  uint32_t failures = txFailures;
+  sendPacket(ADDR_ESC, CMD_SHFW_PASS, action, code, len);
+  return txFailures == failures;
+}
+
+static bool shfwPassRefresh() {
+  bool present = false;
+  if (!shfwPassQuery(present)) {
+    shfwPassKnown = false;
+    shfwPassPresent = false;
+    shfwPassUnlocked = false;
+    return false;
+  }
+  shfwPassKnown = true;
+  shfwPassPresent = present;
+  shfwPassUnlocked = !present;
+  if (present) {
+    uint16_t word;
+    shfwPassUnlocked = shfwReadReg(0xB2, 2, word);
+  }
+  return true;
+}
+
+static void shfwPassWipe() {
+  memset(shfwPassEntry, 0, sizeof(shfwPassEntry));
+  memset(shfwPassFirst, 0, sizeof(shfwPassFirst));
+  shfwPassLen = 0;
 }
 
 static bool shfwEnsure(const ShfwItem& it) {
@@ -1682,7 +1744,7 @@ void nextPage(int dir) {
 
 // ---------- Экраны ----------
 enum Scr : uint8_t { S_MAIN, S_SET, S_APPEAR, S_DISPLAY, S_GAUGE, S_WIDGETS, S_LED, S_LED_COLOR, S_LED_EFFECT, S_OTA, S_PICK, S_CAL,
-                     S_SHFW, S_SHFW_LIST, S_SHFW_EDIT, S_SHFW_BAK, S_SHFW_PROF };
+                     S_SHFW, S_SHFW_LIST, S_SHFW_EDIT, S_SHFW_BAK, S_SHFW_PROF, S_SHFW_PASS };
 static Scr scr = S_MAIN;
 static Scr pickReturn = S_WIDGETS;
 static uint8_t pickSlot = 0;
@@ -2859,27 +2921,95 @@ void drawSettingsScreen() {
       drawS(shfwEnabled ? TR("EDITING: ON", "Правка: ВКЛ") : TR("EDITING: OFF", "Правка: ВЫКЛ"), 20, 55, 2);
       tft.setTextColor(shfwEnabled ? COL_BG : COL_DIM, shfwEnabled ? COL_WARN : COL_PANEL);
       drawS(TR("hold to change (resets on restart)", "удерживайте (сбросится при перезапуске)"), 20, 76, 1);
-      for (int g = 0; g <= SG_COUNT + 1; g++) {                 // предпоследняя строка - профили, последняя - копии
+      for (int g = 0; g < SG_COUNT; g++) {
         int y = 98 + g * 25;
-        bool prof = g == SG_COUNT, bak = g == SG_COUNT + 1, grp = g < SG_COUNT;
         tft.fillRoundRect(8, y, 224, 22, 6, COL_PANEL);
-        tft.fillRect(8, y + 3, 3, 16, bak ? COL_WARN : (prof ? COL_GOOD : (g == SG_EXPERT ? COL_BAD : COL_ACCENT)));
+        tft.fillRect(8, y + 3, 3, 16, g == SG_EXPERT ? COL_BAD : COL_ACCENT);
         tft.setTextDatum(ML_DATUM);
         tft.setTextPadding(0);
         tft.setTextColor(g == SG_EXPERT ? COL_BAD : COL_TXT, COL_PANEL);
-        drawS(bak ? TR("Backup / restore", "Копии / восстановление") : (prof ? TR("Profiles", "Профили") : shfwGroupName(g)), 20, y + 11, 2);
-        if (grp) {
-          snprintf(sb, sizeof(sb), "%d", shfwGroupCount(g));
-          tft.setTextDatum(MR_DATUM);
-          tft.setTextColor(COL_DIM, COL_PANEL);
-          drawS(sb, 206, y + 11, 2);
-        }
+        drawS(shfwGroupName(g), 20, y + 11, 2);
+        snprintf(sb, sizeof(sb), "%d", shfwGroupCount(g));
+        tft.setTextDatum(MR_DATUM);
+        tft.setTextColor(COL_DIM, COL_PANEL);
+        drawS(sb, 206, y + 11, 2);
         tft.drawLine(216, y + 6, 222, y + 11, COL_DIM);
         tft.drawLine(222, y + 11, 216, y + 16, COL_DIM);
       }
-      secLabel(8, 297, TR("Standstill only; verified after write", "Только на стоянке; запись проверяется"));
+      btn(8, 248, 108, 24, TR("Profiles", "Профили"), false, 1);
+      btn(124, 248, 108, 24, TR("Backups", "Копии"), false, 1);
+      tft.fillRoundRect(8, 276, 224, 22, 6, COL_PANEL);
+      tft.fillRect(8, 279, 3, 16, COL_WARN);
+      tft.setTextDatum(ML_DATUM);
+      tft.setTextColor(COL_TXT, COL_PANEL);
+      const char* passState = !shfwPassKnown ? TR("Passcode: check / unlock", "Код: проверить / открыть")
+                            : !shfwPassPresent ? TR("Passcode: not set", "Код: не установлен")
+                            : shfwPassUnlocked ? TR("Passcode: unlocked", "Код: разблокирован")
+                                               : TR("Passcode: locked", "Код: заблокирован");
+      drawS(passState, 20, 287, 1);
       if (shfwLive() && shfwDetected >= 0 && shfwDiag[0]) secLabel(8, 307, shfwDiag);
-      else secLabel(8, 307, TR("Wrong values can damage the scooter", "Неверные значения могут повредить"));
+      else secLabel(8, 307, TR("SHFW changes can affect scooter behavior", "Правки SHFW влияют на самокат"));
+      break;
+    }
+    case S_SHFW_PASS: {
+      settingsHeader(TR("SHFW PASSCODE", "Код SHFW"));
+      if (shfwPassScreenMode == SPM_MENU) {
+        const char* state = !shfwLive() ? TR("Not connected to the scooter", "Нет связи с самокатом")
+                           : !shfwPassKnown ? TR("Status unknown (may be locked)", "Статус неизвестен (возможно, закрыт)")
+                           : !shfwPassPresent ? TR("No passcode is set", "Код не установлен")
+                           : shfwPassUnlocked ? TR("Passcode is set and unlocked", "Код установлен и открыт")
+                                              : TR("Passcode is set and locked", "Код установлен и закрыт");
+        secLabel(8, 38, state);
+        if (!shfwLive()) {
+          btn(8, 74, 224, 42, TR("NOT CONNECTED", "НЕТ СВЯЗИ"), false, 2);
+        } else if (shfwPassKnown && !shfwPassPresent) {
+          btn(8, 74, 224, 42, TR("SET PASSCODE", "УСТАНОВИТЬ КОД"), true, 2);
+        } else if (shfwPassKnown && shfwPassPresent && shfwPassUnlocked) {
+          btn(8, 74, 224, 42, TR("CHANGE PASSCODE", "СМЕНИТЬ КОД"), true, 2);
+          btn(8, 124, 224, 42, TR("RESET PASSCODE", "СБРОСИТЬ КОД"), false, 2);
+        } else {
+          btn(8, 74, 224, 42, TR("UNLOCK SHFW", "РАЗБЛОКИРОВАТЬ SHFW"), true, 2);
+        }
+        btn(8, 182, 224, 38, TR("CHECK STATUS", "ПРОВЕРИТЬ СТАТУС"), false, 2);
+        secLabel(8, 246, TR("A scooter reboot or lock re-locks SHFW.", "Перезапуск или блокировка закроют SHFW."));
+        if (shfwPassMessage[0]) {
+          tft.setTextDatum(TL_DATUM);
+          tft.setTextColor(COL_WARN, COL_BG);
+          drawS(shfwPassMessage, 8, 270, 1);
+        }
+      } else if (shfwPassScreenMode == SPM_RESET_CONFIRM) {
+        secLabel(8, 56, TR("This removes the SHFW passcode.", "Код SHFW будет сброшен."));
+        secLabel(8, 76, TR("Continue only if you intend to remove it.", "Продолжайте только для сброса кода."));
+        btn(8, 132, 224, 44, TR("HOLD TO RESET", "УДЕРЖИВАЙТЕ ДЛЯ СБРОСА"), false, 2);
+        secLabel(8, 192, TR("After reset, SHFW is accessible without a code.", "После сброса SHFW будет доступна без кода."));
+      } else {
+        const char* prompt = shfwPassScreenMode == SPM_UNLOCK ? TR("Enter your 6-10 digit code", "Введите код из 6-10 цифр")
+                           : shfwPassScreenMode == SPM_CONFIRM ? TR("Enter the code again to confirm", "Повторите код для подтверждения")
+                                                               : TR("Enter a new 6-10 digit code", "Введите новый код из 6-10 цифр");
+        secLabel(8, 38, prompt);
+        char masked[11];
+        for (uint8_t i = 0; i < shfwPassLen; i++) masked[i] = '*';
+        masked[shfwPassLen] = 0;
+        tft.fillRoundRect(8, 56, 224, 25, 5, COL_PANEL);
+        tft.setTextDatum(MC_DATUM);
+        tft.setTextColor(COL_TXT, COL_PANEL);
+        drawS(masked, 120, 68, 2);
+        for (uint8_t digit = 1; digit <= 9; digit++) {
+          uint8_t index = digit - 1;
+          int col = index % 3, row = index / 3;
+          btn(8 + col * 78, 88 + row * 38, 70, 34, String(digit).c_str(), false, 2);
+        }
+        btn(8, 202, 70, 34, TR("DEL", "Стереть"), false, 1);
+        btn(85, 202, 70, 34, "0", false, 2);
+        btn(162, 202, 70, 34, TR("CLEAR", "Очистить"), false, 1);
+        btn(8, 250, 108, 40, TR("CANCEL", "ОТМЕНА"), false, 2);
+        btn(124, 250, 108, 40, TR("CONTINUE", "ДАЛЕЕ"), true, 2);
+        if (shfwPassMessage[0]) {
+          tft.setTextDatum(MC_DATUM);
+          tft.setTextColor(COL_BAD, COL_BG);
+          drawS(shfwPassMessage, 120, 307, 1);
+        }
+      }
       break;
     }
     case S_SHFW_BAK: {
@@ -3333,6 +3463,106 @@ void shfwOpenRoot() {
   goScr(S_SHFW);
 }
 
+static void shfwPassOpen() {
+  shfwPassScreenMode = SPM_MENU;
+  shfwPassMessage[0] = 0;
+  shfwPassWipe();
+  if (shfwLive()) {
+    shfwBusy(TR("Checking SHFW passcode...", "Проверка кода SHFW..."));
+    if (!shfwPassRefresh())
+      snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s",
+               TR("Status unavailable; try unlock if SHFW is locked.", "Статус недоступен; если SHFW закрыта, попробуйте открыть."));
+  } else {
+    shfwPassKnown = false;
+    shfwPassPresent = false;
+    shfwPassUnlocked = false;
+    snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s",
+             TR("Connect to the scooter first.", "Сначала подключитесь к самокату."));
+  }
+  goScr(S_SHFW_PASS);
+}
+
+static void shfwPassBegin(ShfwPassScreenMode mode) {
+  shfwPassWipe();
+  shfwPassMessage[0] = 0;
+  shfwPassScreenMode = mode;
+  uiMode = -1;
+}
+
+static void shfwPassSubmit() {
+  if (shfwPassLen < 6 || shfwPassLen > 10) {
+    snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s",
+             TR("Code must contain 6-10 digits.", "Код должен содержать 6-10 цифр."));
+    uiMode = -1;
+    return;
+  }
+  if (shfwPassScreenMode == SPM_SET) {
+    memcpy(shfwPassFirst, shfwPassEntry, shfwPassLen + 1);
+    memset(shfwPassEntry, 0, sizeof(shfwPassEntry));
+    shfwPassLen = 0;
+    shfwPassScreenMode = SPM_CONFIRM;
+    shfwPassMessage[0] = 0;
+    uiMode = -1;
+    return;
+  }
+  if (shfwPassScreenMode == SPM_CONFIRM && strcmp(shfwPassFirst, shfwPassEntry) != 0) {
+    shfwPassWipe();
+    shfwPassScreenMode = SPM_SET;
+    snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s",
+             TR("Codes did not match. Enter a new code.", "Коды не совпали. Введите новый код."));
+    uiMode = -1;
+    return;
+  }
+
+  const uint8_t action = shfwPassScreenMode == SPM_UNLOCK ? 0x01 : 0x02;
+  const uint8_t len = shfwPassLen;
+  uint8_t code[10];
+  memcpy(code, shfwPassEntry, len);
+  shfwBusy(action == 0x01 ? TR("Unlocking SHFW...", "Разблокировка SHFW...")
+                          : TR("Setting SHFW passcode...", "Установка кода SHFW..."));
+  bool sent = shfwPassSend(action, code, len);
+  memset(code, 0, sizeof(code));
+  shfwPassWipe();
+  shfwPassScreenMode = SPM_MENU;
+  if (!sent) {
+    snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s",
+             TR("Command could not be sent.", "Не удалось отправить команду."));
+  } else {
+    delay(180);
+    bool statusOk = shfwPassRefresh();
+    if (action == 0x01 && statusOk && shfwPassPresent && shfwPassUnlocked)
+      snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s", TR("SHFW unlocked.", "SHFW разблокирована."));
+    else if (action == 0x02 && statusOk && shfwPassPresent)
+      snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s", TR("Passcode set.", "Код установлен."));
+    else if (!statusOk)
+      snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s",
+               TR("No status reply; check the result.", "Нет ответа о статусе; проверьте результат."));
+    else
+      snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s",
+               TR("Command rejected or code is incorrect.", "Команда отклонена или код неверен."));
+  }
+  uiMode = -1;
+}
+
+static void shfwPassReset() {
+  shfwBusy(TR("Resetting SHFW passcode...", "Сброс кода SHFW..."));
+  bool sent = shfwPassSend(0x03);
+  if (sent) delay(180);
+  bool statusOk = sent && shfwPassRefresh();
+  shfwPassScreenMode = SPM_MENU;
+  shfwPassWipe();
+  if (!sent) {
+    snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s",
+             TR("Command could not be sent.", "Не удалось отправить команду."));
+  } else if (statusOk && !shfwPassPresent) {
+    snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s", TR("Passcode removed.", "Код сброшен."));
+  } else {
+    snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s",
+             TR("Reset not confirmed; code may still be set.", "Сброс не подтверждён; код может быть установлен."));
+  }
+  uiMode = -1;
+}
+
 void shfwOpenBak() {
   shfwMsg[0] = 0;
   shfwBakSel = 0;
@@ -3535,6 +3765,12 @@ void goBack() {
     case S_SHFW_EDIT: goScr(S_SHFW_LIST); break;
     case S_SHFW_BAK: goScr(S_SHFW); break;
     case S_SHFW_PROF: goScr(S_SHFW); break;
+    case S_SHFW_PASS:
+      shfwPassWipe();
+      shfwPassScreenMode = SPM_MENU;
+      shfwPassMessage[0] = 0;
+      goScr(S_SHFW);
+      break;
     case S_SHFW_LIST: goScr(S_SHFW); break;
     default: goScr(S_SET); break;
   }
@@ -3860,8 +4096,73 @@ void touchSettings() {
       if (!tch.evTap) break;
       for (uint8_t g = 0; g < SG_COUNT; g++)
         if (hit(x, y, 8, 98 + g * 25, 224, 22)) { shfwOpenGroup(g); return; }
-      if (hit(x, y, 8, 98 + SG_COUNT * 25, 224, 22)) { shfwOpenProf(); return; }
-      if (hit(x, y, 8, 98 + (SG_COUNT + 1) * 25, 224, 22)) shfwOpenBak();
+      if (hit(x, y, 8, 248, 108, 24)) { shfwOpenProf(); return; }
+      if (hit(x, y, 124, 248, 108, 24)) { shfwOpenBak(); return; }
+      if (hit(x, y, 8, 276, 224, 22)) { shfwPassOpen(); return; }
+      break;
+
+    case S_SHFW_PASS:
+      if (shfwPassScreenMode == SPM_MENU) {
+        if (!tch.evTap) break;
+        if (hit(x, y, 8, 74, 224, 42)) {
+          if (!shfwLive()) {
+            snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s",
+                     TR("Connect to the scooter first.", "Сначала подключитесь к самокату."));
+            uiMode = -1;
+          } else if (shfwPassKnown && !shfwPassPresent) shfwPassBegin(SPM_SET);
+          else if (shfwPassKnown && shfwPassUnlocked) shfwPassBegin(SPM_SET);
+          else shfwPassBegin(SPM_UNLOCK);
+        } else if (shfwPassKnown && shfwPassPresent && shfwPassUnlocked &&
+                   hit(x, y, 8, 124, 224, 42)) {
+          shfwPassScreenMode = SPM_RESET_CONFIRM;
+          shfwPassMessage[0] = 0;
+          uiMode = -1;
+        } else if (hit(x, y, 8, 182, 224, 38)) {
+          shfwBusy(TR("Checking SHFW passcode...", "Проверка кода SHFW..."));
+          if (!shfwPassRefresh())
+            snprintf(shfwPassMessage, sizeof(shfwPassMessage), "%s",
+                     TR("Status unavailable; try unlock if SHFW is locked.", "Статус недоступен; если SHFW закрыта, попробуйте открыть."));
+          else shfwPassMessage[0] = 0;
+          uiMode = -1;
+        }
+      } else if (shfwPassScreenMode == SPM_RESET_CONFIRM) {
+        if (tch.evLong && hit(x, y, 8, 132, 224, 44)) { shfwPassReset(); return; }
+      } else {
+        if (!tch.evTap) break;
+        if (hit(x, y, 8, 250, 108, 40)) {
+          shfwPassWipe();
+          shfwPassScreenMode = SPM_MENU;
+          shfwPassMessage[0] = 0;
+          uiMode = -1;
+        } else if (hit(x, y, 124, 250, 108, 40)) {
+          shfwPassSubmit();
+        } else if (hit(x, y, 8, 202, 70, 34)) {
+          if (shfwPassLen) shfwPassEntry[--shfwPassLen] = 0;
+          shfwPassMessage[0] = 0;
+          uiMode = -1;
+        } else if (hit(x, y, 85, 202, 70, 34)) {
+          if (shfwPassLen < 10) shfwPassEntry[shfwPassLen++] = '0';
+          shfwPassEntry[shfwPassLen] = 0;
+          shfwPassMessage[0] = 0;
+          uiMode = -1;
+        } else if (hit(x, y, 162, 202, 70, 34)) {
+          shfwPassWipe();
+          shfwPassMessage[0] = 0;
+          uiMode = -1;
+        } else {
+          for (uint8_t digit = 1; digit <= 9; digit++) {
+            uint8_t index = digit - 1;
+            int col = index % 3, row = index / 3;
+            if (hit(x, y, 8 + col * 78, 88 + row * 38, 70, 34)) {
+              if (shfwPassLen < 10) shfwPassEntry[shfwPassLen++] = (char)('0' + digit);
+              shfwPassEntry[shfwPassLen] = 0;
+              shfwPassMessage[0] = 0;
+              uiMode = -1;
+              break;
+            }
+          }
+        }
+      }
       break;
 
     case S_SHFW_BAK:
